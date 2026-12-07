@@ -1,0 +1,37 @@
+#+title: Caption GAN
+
+Run =nix develop=, then =uv sync=.
+
+* Training
+
+From the repo root:
+
+#+begin_src sh
+uv sync --extra cuda126
+data="$WORK/genai-project/data/processed"
+run=$(mktemp -d "$WORK/caption-gan.XXXXXX")
+uv run sft.py --data-dir "$data" --out "$run/sft"
+uv run gan.py --data-dir "$data" --sft "$run/sft" --out "$run/gan"
+#+end_src
+
+SFT saves the adapter with the lowest dev loss. GAN warms up a 4B discriminator
+and saves both adapters under =$run/gan/step-*/=.
+
+* Generation
+
+Use =data= and =run= from the training commands. Writes captions
+for test contests to a JSON file.
+
+#+begin_src sh
+uv run generate.py --data-dir "$data" --out "$run/base.jsonl"
+uv run generate.py --data-dir "$data" --adapter "$run/sft" --out "$run/sft.jsonl"
+uv run generate.py --data-dir "$data" --adapter "$run/gan/step-0300/generator" --out "$run/gan.jsonl"
+#+end_src
+
+Use a different =step-*/generator= path to generate from an earlier GAN checkpoint.
+
+To generate captions for your own comic:
+
+#+begin_src sh
+uv run generate.py --description "Two toast are in an oven rack." --out custom.jsonl
+#+end_src
