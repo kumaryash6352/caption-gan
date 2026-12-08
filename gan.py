@@ -1,8 +1,9 @@
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 import json
 from pathlib import Path
 import random
+import re
 from tempfile import TemporaryDirectory
 
 
@@ -15,6 +16,51 @@ from transformers import AutoTokenizer, Qwen3_5ForCausalLM, Qwen3_5TextForSequen
 from data import describe, load_cartoons, load_ranked_captions, read_jsonl
 from generate import clean_caption, messages
 from sft import LORA_TARGETS, batches
+
+
+STOP = set("""that this with what have from they your about there their would could should just like been were
+when will more them then than into only also some very much here even well over such these those because
+where which while being does doing done make made know think want really thing things going come back time
+said says tell told sure good great right first last never always still something nothing anything everything
+someone anyone everyone people need take give look looks looking little maybe actually again other another
+dont didnt doesnt cant wont isnt arent wasnt youre theyre thats whats were i'm don't didn't doesn't can't
+won't isn't aren't wasn't you're they're that's what's we're it's let's i've you've we've i'll you'll he's
+she's there's here's who's mean okay yeah work after before every since until today year years long
+either thought least better worse guess probably whole enough around without through away ever kind sort
+place part next getting gonna wanna gotta might must shall keep put went goes gets got used use find found""".split())
+
+
+def template_units(caption):
+    words = re.findall(r"[a-z0-9']+", caption.lower())
+    return ({" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
+            | {"w:" + w for w in words if len(w) >= 4 and w not in STOP})
+
+
+class Templates:
+    """Recent captions, to penalize trigrams and content words reused across many other cartoons."""
+
+    def __init__(self, size=2048):
+        self.window, self.counts = deque(maxlen=size), Counter()
+
+    def add(self, number, caption):
+        if len(self.window) == self.window.maxlen:
+            old_number, old = self.window[0]
+            for unit in template_units(old):
+                self.counts[unit] -= 1
+                self.counts[old_number, unit] -= 1
+        self.window.append((number, caption))
+        for unit in template_units(caption):
+            self.counts[unit] += 1
+            self.counts[number, unit] += 1
+
+    def severity(self, number, caption):
+        """0 to 1: the largest share of recent captions for other cartoons that share a unit with this one."""
+        worst = 0.0
+        for unit in template_units(caption) if self.window else ():
+            share = (self.counts[unit] - self.counts[number, unit]) / len(self.window)
+            lo, hi = (0.01, 0.04) if unit.startswith("w:") else (0.03, 0.25)
+            worst = max(worst, min(1.0, max(0.0, (share - lo) / (hi - lo))))
+        return worst
 
 
 def rank_step(score, optimizer, pairs, micro_batch):
@@ -44,7 +90,7 @@ def completion_logps(model, prompt, completions, pad_id):
     return -F.cross_entropy(logits, targets, reduction="none")
 
 
-def advantages(scores, captions):
+def advantages(scores, captions, dup_penalty=1.0):
     scores = scores.clone()
     span = scores.max() - scores.min() + 1
     seen = set()
@@ -53,7 +99,7 @@ def advantages(scores, captions):
         if not key or len(caption.split()) > 30:
             scores[i] -= span
         elif key in seen:
-            scores[i] -= 1
+            scores[i] -= dup_penalty
         seen.add(key)
     return (scores - scores.mean()) / (scores.std(unbiased=False) + 1e-4)
 
@@ -69,7 +115,7 @@ def save_checkpoint(out, step, generator, discriminator):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", required=True, type=Path)
-    parser.add_argument("--sft", required=True, type=Path)
+    parser.add_argument("--sft", type=Path, help="SFT adapter to start from; omit to start from the base model")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--model", default="Qwen/Qwen3.5-9B")
     parser.add_argument("--disc-model", default="Qwen/Qwen3.5-4B")
@@ -82,6 +128,15 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=48)
     parser.add_argument("--save-every", type=int, default=25)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--disc-device", help="device for the discriminator, e.g. cuda:1 (default: same as generator)")
+    parser.add_argument("--disc-lr", type=float, default=1e-5)
+    parser.add_argument("--real-top", type=int, default=30, help="human captions ranked above this count as real")
+    parser.add_argument("--kl", type=float, default=0.02)
+    parser.add_argument("--dup-penalty", type=float, default=1.0)
+    parser.add_argument("--template-penalty", type=float, default=0.0,
+                        help="max penalty for phrases reused across other cartoons")
+    parser.add_argument("--length-match", action="store_true",
+                        help="pair each generated caption with a real caption of similar length")
     args = parser.parse_args()
     if args.warmup_steps is None:
         args.warmup_steps = 0 if args.disc_adapter else 1500
@@ -94,9 +149,10 @@ def main():
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    disc_device = args.disc_device or device
     cartoons = load_cartoons(args.data_dir, "train")
     top = defaultdict(list)
-    for row in load_ranked_captions(args.data_dir, "train", 30):
+    for row in load_ranked_captions(args.data_dir, "train", args.real_top):
         caption = row["caption"].strip()
         if caption:
             top[row["contest_number"]].append(caption)
@@ -118,9 +174,15 @@ def main():
         return [(disc_text(number, a), disc_text(number, b))
                 for number, a, b in rng.choices(preferences, k=count)]
 
+    def real_for(number, caption):
+        if not args.length_match:
+            return rng.choice(top[number])
+        words = len(caption.split())
+        return rng.choice(sorted(top[number], key=lambda h: (abs(len(h.split()) - words), rng.random()))[:3])
+
     dtok = AutoTokenizer.from_pretrained(args.disc_model, padding_side="left")
     disc = Qwen3_5TextForSequenceClassification.from_pretrained(
-        args.disc_model, num_labels=1, dtype=torch.bfloat16, device_map=device,
+        args.disc_model, num_labels=1, dtype=torch.bfloat16, device_map=disc_device,
     )
     disc.config.pad_token_id = dtok.pad_token_id
     if args.disc_adapter:
@@ -132,10 +194,10 @@ def main():
             task_type="SEQ_CLS",
         ))
     disc.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    dopt = torch.optim.AdamW([p for p in disc.parameters() if p.requires_grad], lr=1e-5)
+    dopt = torch.optim.AdamW([p for p in disc.parameters() if p.requires_grad], lr=args.disc_lr)
 
     def score(texts):
-        inputs = dtok(list(texts), return_tensors="pt", padding=True, truncation=True, max_length=384).to(device)
+        inputs = dtok(list(texts), return_tensors="pt", padding=True, truncation=True, max_length=384).to(disc_device)
         return disc(**inputs, use_cache=False).logits.squeeze(-1).float()
 
     args.out.mkdir(parents=True)
@@ -150,15 +212,19 @@ def main():
     end = tok.eos_token_id
     pad = tok.pad_token_id if tok.pad_token_id is not None else end
     base = Qwen3_5ForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, device_map=device)
-    gen = PeftModel.from_pretrained(base, args.sft, is_trainable=True)
-    gen.load_adapter(args.sft, adapter_name="reference")
-    gen.set_adapter("default")
+    if args.sft:
+        gen = PeftModel.from_pretrained(base, args.sft, is_trainable=True)
+        gen.load_adapter(args.sft, adapter_name="reference")
+        gen.set_adapter("default")
+    else:  # fresh LoRA; the KL reference is the base model
+        gen = get_peft_model(base, LoraConfig(r=32, lora_alpha=64, target_modules=LORA_TARGETS, task_type="CAUSAL_LM"))
+    templates = Templates()
     gen.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     gparams = [p for p in gen.parameters() if p.requires_grad]
     gopt = torch.optim.AdamW(gparams, lr=1e-5, weight_decay=0.0)
 
     for step in range(1, args.steps + 1):
-        rollout, pairs = [], []
+        rollout, pairs, new = [], [], []
         gen.eval()
         disc.eval()
         with torch.no_grad():
@@ -175,9 +241,16 @@ def main():
                 completions = [c[:c.index(end) + 1] if end in c else c for c in tokens]
                 captions = [clean_caption(t) for t in tok.batch_decode(completions, skip_special_tokens=True)]
                 fake = [disc_text(number, c or "(no caption)") for c in captions]
-                rewards = advantages(torch.cat([score(b) for b in batches(fake, args.micro_batch)]), captions)
+                scores = torch.cat([score(b) for b in batches(fake, args.micro_batch)])
+                if args.template_penalty:
+                    scores -= args.template_penalty * torch.tensor(
+                        [templates.severity(number, c) for c in captions], device=scores.device)
+                rewards = advantages(scores, captions, args.dup_penalty).to(device)
                 rollout.append((prompt, completions, rewards))
-                pairs.extend((disc_text(number, rng.choice(top[number])), caption) for caption in fake)
+                pairs.extend((disc_text(number, real_for(number, c)), f) for c, f in zip(captions, fake))
+                new.extend((number, c) for c in captions if c)
+        for number, caption in new:
+            templates.add(number, caption)
 
         count = sum(len(c) for _, completions, _ in rollout for c in completions)
         gopt.zero_grad(set_to_none=True)
@@ -189,14 +262,18 @@ def main():
                 reward = rewards[offset:offset + len(chunk)].repeat_interleave(
                     torch.tensor([len(c) for c in chunk], device=device),
                 )
-                gen.set_adapter("reference")
-                with torch.no_grad():
-                    reference = completion_logps(gen, prompt, chunk, pad)
-                gen.set_adapter("default")
+                if args.sft:
+                    gen.set_adapter("reference")
+                    with torch.no_grad():
+                        reference = completion_logps(gen, prompt, chunk, pad)
+                    gen.set_adapter("default")
+                else:
+                    with torch.no_grad(), gen.disable_adapter():
+                        reference = completion_logps(gen, prompt, chunk, pad)
                 logp = completion_logps(gen, prompt, chunk, pad)
                 ratio = (logp - logp.detach()).exp()
                 delta = (reference - logp).clamp(-20, 20)
-                loss = (-reward * ratio + 0.02 * (delta.exp() - delta - 1)).sum() / count
+                loss = (-reward * ratio + args.kl * (delta.exp() - delta - 1)).sum() / count
                 loss.backward()
                 g_loss += loss.item()
         torch.nn.utils.clip_grad_norm_(gparams, 1.0, error_if_nonfinite=True)

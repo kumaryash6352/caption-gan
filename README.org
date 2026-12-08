@@ -17,6 +17,18 @@ uv run gan.py --data-dir "$data" --sft "$run/sft" --out "$run/gan"
 SFT saves the adapter with the lowest dev loss. GAN warms up a 4B discriminator
 and saves both adapters under =$run/gan/step-*/=.
 
+** 27B (GAN E)
+
+Both models start from the plain 27B model (no SFT); the discriminator goes on a
+second GPU. Generate with =--model Qwen/Qwen3.8-27B= and =step-0200/generator=.
+
+#+begin_src sh
+uv run gan.py --data-dir "$data" --out "$run/gan-e" \
+  --model Qwen/Qwen3.8-27B --disc-model Qwen/Qwen3.8-27B --disc-device cuda:1 \
+  --warmup-steps 60 --disc-lr 3e-5 --real-top 10 --length-match \
+  --template-penalty 0.5 --kl 0.1 --dup-penalty 0.5 --steps 200
+#+end_src
+
 * Generation
 
 Use =data= and =run= from the training commands. Writes captions
